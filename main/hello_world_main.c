@@ -1,17 +1,28 @@
 /*
  * ============================================================================
- *  GPS serie (NMEA) + ESP32-C3 + ESP-IDF
+ *  Proyecto 21: Botón de emergencia con ubicación GPS
+ *  ESP32-C3 + módulo GPS serie (NMEA) + ESP-IDF
  * ============================================================================
  *  Conexiones:
  *    GPS VCC -> 3V3        GPS GND -> GND
  *    GPS TX  -> GPIO4 (RX de la ESP32-C3)
  *    GPS RX  -> GPIO5 (TX de la ESP32-C3)
+ *    Botón   -> una pata a GPIO3 y la pata opuesta en diagonal a GND
+ *               (sin resistencia externa: se usa el pull-up interno)
  *
  *  Compilar y grabar:  idf.py build flash monitor
  *
- *  Lee las frases NMEA del GPS por UART1, las decodifica (GGA, RMC y GSV)
- *  y cada 1 segundo muestra posición, altitud, velocidad, satélites, HDOP,
- *  fecha/hora de Argentina y un link de Google Maps.
+ *  Funcionamiento:
+ *   1. Al arrancar, el botón está DESHABILITADO. Cada segundo se informa el
+ *      estado de adquisición de señal hasta obtener el primer fix válido.
+ *   2. Con el primer fix, el sistema queda "ARMADO Y LISTO".
+ *   3. Una tarea lee el GPS continuamente y mantiene en memoria la última
+ *      posición, así el reporte sale sin demora al presionar el botón.
+ *   4. Al presionar el botón se imprime el reporte de emergencia (simulado).
+ *   5. Tras un reporte, las pulsaciones dentro de BLOQUEO_MS se ignoran
+ *      (y se avisa). Los rebotes mecánicos se filtran con un antirrebote.
+ *   6. Si al presionar no hay fix válido, el reporte se genera igual pero
+ *      indicando que la posición NO pudo confirmarse.
  * ============================================================================
  */
 
@@ -22,7 +33,9 @@
 #include <inttypes.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "freertos/semphr.h"
 #include "driver/uart.h"
+#include "driver/gpio.h"
 #include "esp_timer.h"
 
 // ----------------------------------------------------------------------------
@@ -30,27 +43,42 @@
 // ----------------------------------------------------------------------------
 #define DEBUG_NMEA            0      // 1 = imprime las frases NMEA crudas que llegan del GPS
 
+// GPS
 #define GPS_UART_NUM          UART_NUM_1
 #define GPS_BAUD              9600   // Velocidad del GPS (9600 es la típica de fábrica)
 #define GPS_RX_PIN            4      // RX de la ESP32 <- TX del GPS
 #define GPS_TX_PIN            5      // TX de la ESP32 -> RX del GPS
 
+// Botón de emergencia
+// Pulsador de 4 patas: una pata a GPIO3 y la opuesta en diagonal a GND
+// (las patas en diagonal siempre quedan en lados distintos del contacto).
+// Sin resistencia externa: se activa el pull-up interno, el equivalente en
+// ESP-IDF de pinMode(3, INPUT_PULLUP). Suelto = 1, presionado = 0.
+#define BOTON_GPIO            3
+#define BOTON_NIVEL_ACTIVO    0      // 0 = el botón conecta el pin a GND
+#define BOTON_MUESTREO_MS     10     // Cada cuánto se lee el botón
+#define ANTIRREBOTE_MS        30     // Tiempo que el nivel debe ser estable para aceptarlo
+#define BLOQUEO_MS            5000   // Período mínimo entre dos reportes de emergencia
+
+// Tiempos
 #define ZONA_HORARIA          (-3)   // Argentina: UTC-3 (sin horario de verano)
-#define INTERVALO_MS          1000   // Cada cuánto se muestra la información
+#define INTERVALO_ESTADO_MS   1000   // Cada cuánto se revisa/informa el estado del GPS
 #define TIMEOUT_SIN_DATOS_MS  5000   // Tiempo sin caracteres antes de avisar
 #define FIX_MAX_EDAD_MS       3000   // Posición más vieja que esto = sin fix
 #define GSV_MAX_EDAD_MS       5000   // Datos de satélites en vista más viejos se descartan
 
+// Buffers
 #define UART_RX_BUF           1024   // Buffer interno del driver UART
 #define MAX_LINEA             128    // Largo máximo de una frase NMEA (el estándar dice 82)
 #define MAX_CAMPOS            24     // Campos máximos por frase
 #define MAX_CONSTELACIONES    6      // GP, GL, GA, GB, BD, GQ...
 
 // ----------------------------------------------------------------------------
-// Estado del GPS
+// Estado del GPS (compartido entre tareas, protegido por gps_mutex)
 // ----------------------------------------------------------------------------
 typedef struct {
-    double  lat, lng;     bool pos_valida;  int64_t pos_ms;   // Posición y cuándo llegó
+    double  lat, lng;     bool pos_valida;  int64_t pos_ms;   // Última posición válida y cuándo llegó
+    bool    fix_actual;                                       // Lo que dijo el GPS en la última GGA/RMC
     double  alt;          bool alt_valida;                    // Altitud (m)
     double  kmh;          bool vel_valida;                    // Velocidad (km/h)
     int     sats_usados;  bool sats_validos;                  // Satélites usados en el fix
@@ -66,22 +94,38 @@ typedef struct {
     int64_t ms;
 } gsv_t;
 
+// Copia del estado que usan las otras tareas (se toma de una vez, con el mutex)
+typedef struct {
+    gps_t    g;
+    bool     hay_fix;       // Fix válido Y reciente
+    int64_t  edad_pos_ms;   // Antigüedad de la última posición válida
+    int      en_vista;
+    uint32_t chars_rx, frases_ok, frases_mal;
+} estado_t;
+
 static gps_t gps;
 static gsv_t gsv[MAX_CONSTELACIONES];
-
-// Estadísticas para diagnóstico
 static uint32_t chars_rx;     // Caracteres recibidos del GPS
 static uint32_t frases_ok;    // Frases con checksum correcto
 static uint32_t frases_mal;   // Frases con checksum incorrecto o basura
+
+static SemaphoreHandle_t gps_mutex;      // Protege gps, gsv y contadores
+static SemaphoreHandle_t consola_mutex;  // Evita que se mezclen mensajes de distintas tareas
+
+static volatile bool armado = false;     // true desde el primer fix válido
 
 static int64_t ahora_ms(void)
 {
     return esp_timer_get_time() / 1000;
 }
 
-// ----------------------------------------------------------------------------
-// Utilidades de parseo
-// ----------------------------------------------------------------------------
+#define CONSOLA_TOMAR()  xSemaphoreTake(consola_mutex, portMAX_DELAY)
+#define CONSOLA_SOLTAR() xSemaphoreGive(consola_mutex)
+#define LOG(...)         do { CONSOLA_TOMAR(); printf(__VA_ARGS__); CONSOLA_SOLTAR(); } while (0)
+
+// ============================================================================
+//  PARSER NMEA
+// ============================================================================
 static int hex_a_int(char c)
 {
     if (c >= '0' && c <= '9') return c - '0';
@@ -157,12 +201,10 @@ static void guardar_posicion(char *lat, char *ns, char *lon, char *ew)
         gps.lng = lo;
         gps.pos_valida = true;
         gps.pos_ms = ahora_ms();
+        gps.fix_actual = true;
     }
 }
 
-// ----------------------------------------------------------------------------
-// Frases NMEA
-// ----------------------------------------------------------------------------
 // GGA: hora, posición, calidad de fix, satélites usados, HDOP, altitud
 //   $xxGGA,hhmmss.ss,lat,N,lon,W,calidad,sats,hdop,alt,M,...
 static void procesar_gga(char **c, int n)
@@ -176,6 +218,8 @@ static void procesar_gga(char **c, int n)
     if (calidad > 0) {
         guardar_posicion(c[2], c[3], c[4], c[5]);
         if (*c[9]) { gps.alt = strtod(c[9], NULL); gps.alt_valida = true; }
+    } else {
+        gps.fix_actual = false;
     }
 }
 
@@ -197,6 +241,8 @@ static void procesar_rmc(char **c, int n)
     if (c[2][0] == 'A') {
         guardar_posicion(c[3], c[4], c[5], c[6]);
         if (*c[7]) { gps.kmh = strtod(c[7], NULL) * 1.852; gps.vel_valida = true; }
+    } else {
+        gps.fix_actual = false;
     }
 }
 
@@ -230,7 +276,7 @@ static int satelites_en_vista(void)
 static void procesar_linea(char *linea)
 {
 #if DEBUG_NMEA
-    printf("%s\n", linea);   // Frase NMEA cruda
+    LOG("%s\n", linea);   // Frase NMEA cruda
 #endif
     if (!verificar_checksum(linea)) {
         frases_mal++;
@@ -253,9 +299,24 @@ static void procesar_linea(char *linea)
     else if (strcmp(tipo, "GSV") == 0) procesar_gsv(talker, campos, n);
 }
 
-// ----------------------------------------------------------------------------
-// Zona horaria (corrige día/mes/año cuando la resta cruza la medianoche)
-// ----------------------------------------------------------------------------
+// Copia atómica del estado del GPS para usarlo fuera de la tarea del GPS
+static void tomar_estado(estado_t *e)
+{
+    xSemaphoreTake(gps_mutex, portMAX_DELAY);
+    int64_t t = ahora_ms();
+    e->g           = gps;
+    e->edad_pos_ms = t - gps.pos_ms;
+    e->hay_fix     = gps.pos_valida && gps.fix_actual && e->edad_pos_ms < FIX_MAX_EDAD_MS;
+    e->en_vista    = satelites_en_vista();
+    e->chars_rx    = chars_rx;
+    e->frases_ok   = frases_ok;
+    e->frases_mal  = frases_mal;
+    xSemaphoreGive(gps_mutex);
+}
+
+// ============================================================================
+//  FECHA / HORA LOCAL
+// ============================================================================
 static bool es_bisiesto(int a)
 {
     return (a % 4 == 0 && a % 100 != 0) || (a % 400 == 0);
@@ -267,6 +328,7 @@ static int dias_del_mes(int mes, int anio)
     return (mes == 2 && es_bisiesto(anio)) ? 29 : dias[mes - 1];
 }
 
+// Suma el offset a la hora corrigiendo día/mes/año si se cruza la medianoche
 static void aplicar_zona_horaria(int *anio, int *mes, int *dia, int *hora, int offset)
 {
     *hora += offset;
@@ -286,117 +348,32 @@ static void aplicar_zona_horaria(int *anio, int *mes, int *dia, int *hora, int o
     }
 }
 
-// ----------------------------------------------------------------------------
-// Reportes
-// ----------------------------------------------------------------------------
-static void imprimir_fecha_hora_local(void)
+static void formatear_hora_local(const gps_t *g, char *buf, size_t tam)
 {
-    if (!gps.fecha_valida || !gps.hora_valida) {
-        printf("Fecha/hora   : (todavía no disponible)\n");
+    if (!g->fecha_valida || !g->hora_valida) {
+        snprintf(buf, tam, "(hora GPS no disponible)");
         return;
     }
-    int anio = gps.anio, mes = gps.mes, dia = gps.dia, hora = gps.hora;
+    int anio = g->anio, mes = g->mes, dia = g->dia, hora = g->hora;
     aplicar_zona_horaria(&anio, &mes, &dia, &hora, ZONA_HORARIA);
-    printf("Fecha/hora   : %02d/%02d/%04d %02d:%02d:%02d (UTC%+d)\n",
-           dia, mes, anio, hora, gps.min, gps.seg, ZONA_HORARIA);
+    snprintf(buf, tam, "%02d/%02d/%04d %02d:%02d:%02d (UTC%+d)",
+             dia, mes, anio, hora, g->min, g->seg, ZONA_HORARIA);
 }
 
-static void imprimir_con_fix(void)
+// ============================================================================
+//  TAREA GPS: lee la UART continuamente y actualiza la última posición
+// ============================================================================
+static void tarea_gps(void *arg)
 {
-    printf("----------------- GPS con FIX -----------------\n");
-    printf("Latitud      : %.6f\n", gps.lat);
-    printf("Longitud     : %.6f\n", gps.lng);
-
-    if (gps.alt_valida) printf("Altitud      : %.1f m\n", gps.alt);
-    else                printf("Altitud      : (no disponible)\n");
-
-    if (gps.vel_valida) printf("Velocidad    : %.1f km/h\n", gps.kmh);
-    else                printf("Velocidad    : (no disponible)\n");
-
-    printf("Satélites    : %d usados / %d en vista\n",
-           gps.sats_validos ? gps.sats_usados : 0, satelites_en_vista());
-
-    if (gps.hdop_valido) printf("HDOP         : %.2f\n", gps.hdop);
-    else                 printf("HDOP         : (no disponible)\n");
-
-    imprimir_fecha_hora_local();
-    printf("Google Maps  : https://www.google.com/maps?q=%.6f,%.6f\n\n", gps.lat, gps.lng);
-}
-
-static void imprimir_sin_fix(void)
-{
-    printf("Buscando satélites... en vista: %d | caracteres recibidos: %" PRIu32
-           " | frases OK: %" PRIu32 " | frases con error: %" PRIu32 "\n",
-           satelites_en_vista(), chars_rx, frases_ok, frases_mal);
-}
-
-static void imprimir_aviso_sin_datos(void)
-{
-    printf("\n");
-    printf("**************************************************************\n");
-    printf("*  ATENCION: no llega ningún dato del GPS.                    *\n");
-    printf("*  Revisá:                                                    *\n");
-    printf("*   - Cableado: GPS TX -> GPIO4 y GPS RX -> GPIO5             *\n");
-    printf("*     (lo más común es tener TX/RX invertidos).               *\n");
-    printf("*   - Alimentación: VCC a 3V3 y GND a GND.                    *\n");
-    printf("*   - Velocidad: GPS_BAUD = %-6d (probá 4800/9600/38400/115200)\n", GPS_BAUD);
-    printf("**************************************************************\n\n");
-}
-
-static void imprimir_aviso_baudios(void)
-{
-    // Llegan caracteres pero ninguna frase válida: casi seguro baudios incorrectos
-    printf("AVISO: llegaron %" PRIu32 " caracteres pero ninguna frase NMEA válida. "
-           "Probablemente GPS_BAUD (%d) no coincide con la del módulo.\n", chars_rx, GPS_BAUD);
-}
-
-static void reportar(int64_t ms_desde_inicio)
-{
-    bool sin_datos   = ms_desde_inicio > TIMEOUT_SIN_DATOS_MS && chars_rx == 0;
-    bool baudios_mal = chars_rx > 500 && frases_ok == 0;
-    bool hay_fix     = gps.pos_valida && (ahora_ms() - gps.pos_ms) < FIX_MAX_EDAD_MS;
-
-    if      (sin_datos)   imprimir_aviso_sin_datos();
-    else if (baudios_mal) imprimir_aviso_baudios();
-    else if (hay_fix)     imprimir_con_fix();
-    else                  imprimir_sin_fix();
-}
-
-// ----------------------------------------------------------------------------
-// Programa principal
-// ----------------------------------------------------------------------------
-void app_main(void)
-{
-    // UART1: 8 bits, sin paridad, 1 bit de stop, pines RX/TX elegidos
-    const uart_config_t cfg = {
-        .baud_rate  = GPS_BAUD,
-        .data_bits  = UART_DATA_8_BITS,
-        .parity     = UART_PARITY_DISABLE,
-        .stop_bits  = UART_STOP_BITS_1,
-        .flow_ctrl  = UART_HW_FLOWCTRL_DISABLE,
-        .source_clk = UART_SCLK_DEFAULT,
-    };
-    ESP_ERROR_CHECK(uart_driver_install(GPS_UART_NUM, UART_RX_BUF * 2, 0, 0, NULL, 0));
-    ESP_ERROR_CHECK(uart_param_config(GPS_UART_NUM, &cfg));
-    ESP_ERROR_CHECK(uart_set_pin(GPS_UART_NUM, GPS_TX_PIN, GPS_RX_PIN,
-                                 UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE));
-
-    printf("\n=== GPS + ESP32-C3 + ESP-IDF ===\n");
-    printf("UART1: RX=GPIO%d, TX=GPIO%d, %d baudios\n", GPS_RX_PIN, GPS_TX_PIN, GPS_BAUD);
-#if DEBUG_NMEA
-    printf("Modo depuración ACTIVO: se muestran las frases NMEA crudas.\n");
-#endif
-    printf("\n");
-
     uint8_t buf[256];
     char linea[MAX_LINEA];
     int largo = 0;
-    int64_t inicio = ahora_ms();
-    int64_t ultimo_reporte = inicio;
 
     while (1) {
-        // 1) Leer lo que haya llegado (espera como máximo 50 ms)
         int n = uart_read_bytes(GPS_UART_NUM, buf, sizeof(buf), pdMS_TO_TICKS(50));
+        if (n <= 0) continue;
+
+        xSemaphoreTake(gps_mutex, portMAX_DELAY);
         for (int i = 0; i < n; i++) {
             char ch = (char)buf[i];
             chars_rx++;
@@ -414,12 +391,205 @@ void app_main(void)
                 frases_mal++;
             }
         }
+        xSemaphoreGive(gps_mutex);
+    }
+}
 
-        // 2) Mostrar información una vez por segundo
-        int64_t t = ahora_ms();
-        if (t - ultimo_reporte >= INTERVALO_MS) {
-            ultimo_reporte = t;
-            reportar(t - inicio);
+// ============================================================================
+//  REPORTE DE EMERGENCIA
+// ============================================================================
+static void enviar_reporte_emergencia(int numero)
+{
+    estado_t e;
+    tomar_estado(&e);   // Posición más reciente en memoria: no hay que esperar al GPS
+
+    char hora[48];
+    formatear_hora_local(&e.g, hora, sizeof(hora));
+
+    CONSOLA_TOMAR();
+    printf("\n");
+    printf("!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!\n");
+    printf("!!  ALERTA DE EMERGENCIA #%d\n", numero);
+    printf("!!  Hora: %s\n", hora);
+
+    if (e.hay_fix) {
+        printf("!!  Posición CONFIRMADA (fix GPS válido, dato de hace %.1f s)\n",
+               e.edad_pos_ms / 1000.0);
+        printf("!!  Latitud  : %.6f\n", e.g.lat);
+        printf("!!  Longitud : %.6f\n", e.g.lng);
+        printf("!!  Satélites: %d", e.g.sats_validos ? e.g.sats_usados : 0);
+        if (e.g.hdop_valido) printf(" | HDOP: %.2f", e.g.hdop);
+        printf("\n");
+        printf("!!  Mapa     : https://www.google.com/maps?q=%.6f,%.6f\n", e.g.lat, e.g.lng);
+    } else {
+        printf("!!  *** POSICIÓN NO CONFIRMADA: no hay fix GPS válido en este momento ***\n");
+        if (e.g.pos_valida) {
+            printf("!!  Última posición conocida (hace %lld s, puede estar DESACTUALIZADA):\n",
+                   (long long)(e.edad_pos_ms / 1000));
+            printf("!!    Latitud  : %.6f\n", e.g.lat);
+            printf("!!    Longitud : %.6f\n", e.g.lng);
+        } else {
+            printf("!!  No se dispone de ninguna posición previa.\n");
+        }
+    }
+
+    printf("!!  >> Reporte de emergencia enviado (simulado)\n");
+    printf("!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!\n\n");
+    CONSOLA_SOLTAR();
+}
+
+// Se llama una vez por cada pulsación real (ya filtrado el rebote)
+static void manejar_pulsacion(void)
+{
+    static int     reportes = 0;
+    static int64_t ultimo_reporte_ms = 0;
+    int64_t t = ahora_ms();
+
+    if (!armado) {
+        LOG("[BOTÓN] Pulsación ignorada: el sistema todavía no está armado "
+            "(esperando el primer fix GPS).\n");
+        return;
+    }
+
+    if (reportes > 0 && t - ultimo_reporte_ms < BLOQUEO_MS) {
+        LOG("[BOTÓN] Pulsación IGNORADA: dentro del período de bloqueo tras el reporte #%d "
+            "(faltan %.1f s).\n", reportes, (BLOQUEO_MS - (t - ultimo_reporte_ms)) / 1000.0);
+        return;
+    }
+
+    reportes++;
+    ultimo_reporte_ms = t;
+    enviar_reporte_emergencia(reportes);
+}
+
+// ============================================================================
+//  TAREA BOTÓN: muestreo + antirrebote
+// ============================================================================
+// El nivel tiene que mantenerse estable ANTIRREBOTE_MS para aceptarse. Así un
+// rebote mecánico (al presionar o al soltar) nunca cuenta como otra pulsación.
+// Mantener el botón apretado tampoco repite: solo cuenta el flanco de presión.
+static void tarea_boton(void *arg)
+{
+    const int muestras_necesarias = ANTIRREBOTE_MS / BOTON_MUESTREO_MS;
+    bool presionado_estable = false;
+    int  contador = 0;
+
+    while (1) {
+        bool presionado = (gpio_get_level(BOTON_GPIO) == BOTON_NIVEL_ACTIVO);
+
+        if (presionado != presionado_estable) {
+            if (++contador >= muestras_necesarias) {
+                presionado_estable = presionado;
+                contador = 0;
+                if (presionado_estable) manejar_pulsacion();
+            }
+        } else {
+            contador = 0;
+        }
+        vTaskDelay(pdMS_TO_TICKS(BOTON_MUESTREO_MS));
+    }
+}
+
+// ============================================================================
+//  ESTADO DEL SISTEMA (tarea principal)
+// ============================================================================
+static void informar_adquisicion(const estado_t *e, int64_t ms_desde_inicio)
+{
+    if (ms_desde_inicio > TIMEOUT_SIN_DATOS_MS && e->chars_rx == 0) {
+        LOG("[GPS] ATENCION: no llega ningún dato del GPS. Revisá el cableado "
+            "(GPS TX -> GPIO%d, GPS RX -> GPIO%d; lo más común es tenerlos invertidos), "
+            "la alimentación y GPS_BAUD (%d).\n", GPS_RX_PIN, GPS_TX_PIN, GPS_BAUD);
+    } else if (e->chars_rx > 500 && e->frases_ok == 0) {
+        LOG("[GPS] ATENCION: llegan datos pero ninguna frase NMEA válida. "
+            "Probablemente GPS_BAUD (%d) no coincide con la del módulo.\n", GPS_BAUD);
+    } else {
+        LOG("[GPS] Adquiriendo señal (%lld s)... satélites en vista: %d | usados: %d | "
+            "caracteres recibidos: %" PRIu32 " | botón DESHABILITADO\n",
+            (long long)(ms_desde_inicio / 1000), e->en_vista,
+            e->g.sats_validos ? e->g.sats_usados : 0, e->chars_rx);
+    }
+}
+
+void app_main(void)
+{
+    gps_mutex     = xSemaphoreCreateMutex();
+    consola_mutex = xSemaphoreCreateMutex();
+
+    // UART1 para el GPS: 8 bits, sin paridad, 1 bit de stop
+    const uart_config_t uart_cfg = {
+        .baud_rate  = GPS_BAUD,
+        .data_bits  = UART_DATA_8_BITS,
+        .parity     = UART_PARITY_DISABLE,
+        .stop_bits  = UART_STOP_BITS_1,
+        .flow_ctrl  = UART_HW_FLOWCTRL_DISABLE,
+        .source_clk = UART_SCLK_DEFAULT,
+    };
+    ESP_ERROR_CHECK(uart_driver_install(GPS_UART_NUM, UART_RX_BUF * 2, 0, 0, NULL, 0));
+    ESP_ERROR_CHECK(uart_param_config(GPS_UART_NUM, &uart_cfg));
+    ESP_ERROR_CHECK(uart_set_pin(GPS_UART_NUM, GPS_TX_PIN, GPS_RX_PIN,
+                                 UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE));
+
+    // Botón: entrada con pull-up interno (equivale a pinMode(3, INPUT_PULLUP))
+    const gpio_config_t boton_cfg = {
+        .pin_bit_mask = 1ULL << BOTON_GPIO,
+        .mode         = GPIO_MODE_INPUT,
+        .pull_up_en   = GPIO_PULLUP_ENABLE,
+        .pull_down_en = GPIO_PULLDOWN_DISABLE,
+        .intr_type    = GPIO_INTR_DISABLE,
+    };
+    ESP_ERROR_CHECK(gpio_config(&boton_cfg));
+
+    printf("\n=== Proyecto 21: Botón de emergencia con ubicación GPS ===\n");
+    printf("GPS: UART1 RX=GPIO%d TX=GPIO%d a %d baudios | Botón: GPIO%d | Bloqueo: %d s\n",
+           GPS_RX_PIN, GPS_TX_PIN, GPS_BAUD, BOTON_GPIO, BLOQUEO_MS / 1000);
+#if DEBUG_NMEA
+    printf("Modo depuración ACTIVO: se muestran las frases NMEA crudas.\n");
+#endif
+    printf("Esperando fix GPS para habilitar el botón...\n\n");
+
+    xTaskCreate(tarea_gps,   "gps",   4096, NULL, 5, NULL);
+    xTaskCreate(tarea_boton, "boton", 4096, NULL, 6, NULL);  // Más prioridad: respuesta inmediata
+
+    int64_t inicio = ahora_ms();
+    bool fix_anterior = false;
+
+    while (1) {
+        vTaskDelay(pdMS_TO_TICKS(INTERVALO_ESTADO_MS));
+
+        estado_t e;
+        tomar_estado(&e);
+        int64_t transcurrido = ahora_ms() - inicio;
+
+        if (!armado) {
+            if (e.hay_fix) {
+                // Primer fix válido: se habilita el botón
+                armado = true;
+                fix_anterior = true;
+                CONSOLA_TOMAR();
+                printf("\n==============================================================\n");
+                printf("  Fix GPS obtenido en %lld s (%d satélites",
+                       (long long)(transcurrido / 1000), e.g.sats_validos ? e.g.sats_usados : 0);
+                if (e.g.hdop_valido) printf(", HDOP %.2f", e.g.hdop);
+                printf(")\n");
+                printf("  Posición: %.6f, %.6f\n", e.g.lat, e.g.lng);
+                printf("  >>> SISTEMA ARMADO Y LISTO <<<\n");
+                printf("  Presioná el botón para enviar un reporte de emergencia.\n");
+                printf("==============================================================\n\n");
+                CONSOLA_SOLTAR();
+            } else {
+                informar_adquisicion(&e, transcurrido);
+            }
+        } else {
+            // Ya armado: la posición se actualiza sola en segundo plano.
+            // Solo se avisa si cambia el estado del fix.
+            if (fix_anterior && !e.hay_fix) {
+                LOG("[GPS] ATENCION: se perdió el fix. Los reportes indicarán "
+                    "que la posición NO está confirmada.\n");
+            } else if (!fix_anterior && e.hay_fix) {
+                LOG("[GPS] Fix recuperado (%d satélites). Posición confirmada nuevamente.\n",
+                    e.g.sats_validos ? e.g.sats_usados : 0);
+            }
+            fix_anterior = e.hay_fix;
         }
     }
 }

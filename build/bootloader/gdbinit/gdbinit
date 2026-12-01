@@ -1,0 +1,2 @@
+source C:/esp/proyectos/hello_world/build/bootloader/gdbinit/symbols
+source C:/esp/proyectos/hello_world/build/bootloader/gdbinit/connect

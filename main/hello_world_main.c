@@ -90,10 +90,7 @@ typedef struct {
 // Satélites en vista, informados por las frases GSV (una por constelación)
 typedef struct {
     char    talker[3];    // "GP" = GPS, "GL" = GLONASS, "GA" = Galileo, "GB"/"BD" = BeiDou
-    int     en_vista;     // Satélites que el GPS cree que están en el cielo (según almanaque)
-    int     con_senal;    // De esos, cuántos se reciben realmente (SNR > 0)
-    int     snr_max;      // Mejor señal recibida (dB-Hz)
-    int     acum_con_senal, acum_snr_max;   // Acumuladores mientras llegan los mensajes GSV
+    int     en_vista;
     int64_t ms;
 } gsv_t;
 
@@ -102,9 +99,7 @@ typedef struct {
     gps_t    g;
     bool     hay_fix;       // Fix válido Y reciente
     int64_t  edad_pos_ms;   // Antigüedad de la última posición válida
-    int      en_vista;      // Satélites en el cielo según el GPS
-    int      con_senal;     // Satélites que realmente se reciben (SNR > 0)
-    int      snr_max;       // Mejor SNR (dB-Hz)
+    int      en_vista;
     uint32_t chars_rx, frases_ok, frases_mal;
 } estado_t;
 
@@ -251,15 +246,11 @@ static void procesar_rmc(char **c, int n)
     }
 }
 
-// GSV: satélites en vista de una constelación. Viene partido en varios mensajes,
-// cada uno con hasta 4 satélites de 4 campos (PRN, elevación, azimut, SNR):
-//   $xxGSV,total_msgs,num_msg,sats_en_vista,prn,elev,az,snr,prn,elev,az,snr,...
-// El SNR vacío o 0 significa que el satélite NO se está recibiendo.
+// GSV: satélites en vista de una constelación (campo 3)
+//   $xxGSV,total_msgs,num_msg,sats_en_vista,...
 static void procesar_gsv(const char *talker, char **c, int n)
 {
-    if (n < 4 || !*c[1] || !*c[2] || !*c[3]) return;
-    int total_msgs = atoi(c[1]);
-    int num_msg    = atoi(c[2]);
+    if (n < 4 || !*c[3]) return;
 
     // Busca la constelación; si no está, usa el lugar libre o el más viejo
     int idx = 0;
@@ -267,40 +258,19 @@ static void procesar_gsv(const char *talker, char **c, int n)
         if (strcmp(gsv[i].talker, talker) == 0) { idx = i; break; }
         if (gsv[i].ms < gsv[idx].ms) idx = i;
     }
-    gsv_t *g = &gsv[idx];
-    strncpy(g->talker, talker, sizeof(g->talker) - 1);
-    g->en_vista = atoi(c[3]);
-    g->ms = ahora_ms();
-
-    if (num_msg == 1) { g->acum_con_senal = 0; g->acum_snr_max = 0; }
-
-    // Bloques de 4 campos desde el campo 4; el SNR es el 4º de cada bloque
-    for (int b = 4; b + 3 < n; b += 4) {
-        int snr = *c[b + 3] ? atoi(c[b + 3]) : 0;
-        if (snr > 0) {
-            g->acum_con_senal++;
-            if (snr > g->acum_snr_max) g->acum_snr_max = snr;
-        }
-    }
-
-    if (num_msg >= total_msgs) {   // Último mensaje del grupo: se publican los totales
-        g->con_senal = g->acum_con_senal;
-        g->snr_max   = g->acum_snr_max;
-    }
+    strncpy(gsv[idx].talker, talker, sizeof(gsv[idx].talker) - 1);
+    gsv[idx].en_vista = atoi(c[3]);
+    gsv[idx].ms = ahora_ms();
 }
 
-// Suma de todas las constelaciones con datos recientes
-static void satelites_en_vista(int *en_vista, int *con_senal, int *snr_max)
+static int satelites_en_vista(void)
 {
-    *en_vista = *con_senal = *snr_max = 0;
+    int total = 0;
     int64_t t = ahora_ms();
     for (int i = 0; i < MAX_CONSTELACIONES; i++) {
-        if (gsv[i].talker[0] && t - gsv[i].ms < GSV_MAX_EDAD_MS) {
-            *en_vista  += gsv[i].en_vista;
-            *con_senal += gsv[i].con_senal;
-            if (gsv[i].snr_max > *snr_max) *snr_max = gsv[i].snr_max;
-        }
+        if (gsv[i].talker[0] && t - gsv[i].ms < GSV_MAX_EDAD_MS) total += gsv[i].en_vista;
     }
+    return total;
 }
 
 static void procesar_linea(char *linea)
@@ -337,7 +307,7 @@ static void tomar_estado(estado_t *e)
     e->g           = gps;
     e->edad_pos_ms = t - gps.pos_ms;
     e->hay_fix     = gps.pos_valida && gps.fix_actual && e->edad_pos_ms < FIX_MAX_EDAD_MS;
-    satelites_en_vista(&e->en_vista, &e->con_senal, &e->snr_max);
+    e->en_vista    = satelites_en_vista();
     e->chars_rx    = chars_rx;
     e->frases_ok   = frases_ok;
     e->frases_mal  = frases_mal;
@@ -533,14 +503,10 @@ static void informar_adquisicion(const estado_t *e, int64_t ms_desde_inicio)
         LOG("[GPS] ATENCION: llegan datos pero ninguna frase NMEA válida. "
             "Probablemente GPS_BAUD (%d) no coincide con la del módulo.\n", GPS_BAUD);
     } else {
-        // "con señal" es lo que importa: hacen falta >= 4 con SNR de ~25-30 dB-Hz o más
-        const char *calidad = e->snr_max >= 30 ? "buena"
-                            : e->snr_max >= 20 ? "débil"
-                            : e->snr_max >  0  ? "muy débil" : "sin señal";
-        LOG("[GPS] Adquiriendo señal (%lld s)... en vista: %d | con señal: %d | "
-            "mejor SNR: %d dB-Hz (%s) | usados: %d | botón DESHABILITADO\n",
-            (long long)(ms_desde_inicio / 1000), e->en_vista, e->con_senal,
-            e->snr_max, calidad, e->g.sats_validos ? e->g.sats_usados : 0);
+        LOG("[GPS] Adquiriendo señal (%lld s)... satélites en vista: %d | usados: %d | "
+            "caracteres recibidos: %" PRIu32 " | botón DESHABILITADO\n",
+            (long long)(ms_desde_inicio / 1000), e->en_vista,
+            e->g.sats_validos ? e->g.sats_usados : 0, e->chars_rx);
     }
 }
 
